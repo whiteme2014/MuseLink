@@ -82,6 +82,41 @@ export function editFileAccessPolicy(
   return policy;
 }
 
+export type AccessScope = "off" | "folders" | "all_local";
+export type AccessScopes = Record<(typeof accessOperations)[number], AccessScope>;
+
+/**
+ * 混合授权构建：每项操作独立选择关闭 / 指定文件夹 / 整盘磁盘，
+ * 文件夹清单与磁盘清单同时保留；mode 仅作派生标记（任一操作整盘即 full）。
+ * 已保存的文件夹逐项权限按路径沿用，新文件夹默认全部开启。
+ */
+export function buildFileAccessPolicy(
+  saved: FileAccessPolicy | null,
+  roots: FileAccessPolicy["roots"],
+  disks: string[] | null,
+  scopes: AccessScopes,
+): FileAccessPolicy {
+  const values = accessOperations.map(operation => scopes[operation]);
+  const policy: FileAccessPolicy = {
+    mode: values.includes("all_local") ? "full" : "folders",
+    roots,
+    disks: values.includes("all_local") ? disks ?? undefined : undefined,
+    search: scopes.search,
+    read: scopes.read,
+    write: scopes.write,
+  };
+  if (Object.keys(roots).length) {
+    const aliasByPath = new Map(Object.entries(saved?.roots ?? {}).map(([alias, path]) => [path, alias]));
+    policy.folder_grants = Object.fromEntries(Object.entries(roots).map(([alias, path]) => {
+      const previous = saved?.roots[alias] === path ? alias : aliasByPath.get(path);
+      const grant = (operation: keyof FolderGrant) =>
+        previous !== undefined && saved?.folder_grants ? folderGrantEnabled(saved, operation, previous) : true;
+      return [alias, { search: grant("search"), read: grant("read"), write: grant("write") }];
+    }));
+  }
+  return policy;
+}
+
 export function hasFileGrant(policy: FileAccessPolicy | null) {
   return !!policy && accessOperations.some(operation => policy[operation] === "all_local"
     || (policy[operation] === "folders" && Object.keys(policy.roots).some(alias => folderGrantEnabled(policy, operation, alias))));

@@ -39,6 +39,8 @@ export type ExecMode = "direct" | "powershell" | "cmd";
 export type RiskTier = "auto" | "session" | "always";
 export type ApprovalDecision = "allow_once" | "allow_session" | "deny";
 export type TimedGrantTier = "sandbox" | "full";
+export type FullControlMode = "hours_24" | "always";
+export interface FullControlView { active: boolean; deadline_ms: number | null }
 export type RemoteApprovalMode = "remote_preferred" | "remote_only" | "both";
 export interface AgentTokenScopes {
   search: boolean;
@@ -183,10 +185,11 @@ export interface Snapshot {
   pending_approvals: ApprovalView[];
   exec_sessions: SessionGrantView[];
   timed_grants: TimedGrantView[];
+  full_control: FullControlView;
   recent_execs: RecentExecView[];
   remote_approval: RemoteApprovalSnapshot;
   home: string; config: BridgeConfig;
-  desktop: { desired_enabled: boolean; provider: ProviderSettings; start_minimized: boolean; close_to_tray: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean };
+  desktop: { desired_enabled: boolean; provider: ProviderSettings; start_minimized: boolean; close_to_tray: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; full_control_enabled?: boolean; full_control_mode?: FullControlMode; full_control_enabled_at_ms?: number; screen_share_enabled?: boolean; legacy_api_enabled?: boolean };
   suggested_device_name: string | null;
   status: TunnelStatus;
   stats: ActivityStats & { file_activity: ActivityStats };
