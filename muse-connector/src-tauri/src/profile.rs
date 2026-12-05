@@ -298,6 +298,18 @@ fn default_language() -> Language {
     Language::detect_system()
 }
 
+/// 「完全控制」总开关的有效期模式（只能在本机桌面端开启）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FullControlMode {
+    /// 开启 24 小时后自动关闭。
+    #[default]
+    #[serde(rename = "hours_24")]
+    Hours24,
+    /// 一直开启，直到在本机手动关闭。
+    #[serde(rename = "always")]
+    Always,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopState {
@@ -314,6 +326,12 @@ pub struct DesktopState {
     pub exec_enabled: bool,
     pub remote_approval_enabled: bool,
     pub remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode,
+    pub full_control_enabled: bool,
+    pub full_control_mode: FullControlMode,
+    pub full_control_enabled_at_ms: u64,
+    /// 「允许远程看屏幕」开关（只能在本机桌面端切换，默认关）：开启后持有
+    /// agent 令牌的 Muse 可经 GET /agent/v1/screen 即时抓取本机屏幕截图。
+    pub screen_share_enabled: bool,
     pub legacy_api_enabled: bool,
     pub permission_mode: String,
     pub capabilities: Vec<String>,
@@ -333,6 +351,10 @@ impl Default for DesktopState {
             exec_enabled: false,
             remote_approval_enabled: false,
             remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode::default(),
+            full_control_enabled: false,
+            full_control_mode: FullControlMode::default(),
+            full_control_enabled_at_ms: 0,
+            screen_share_enabled: false,
             legacy_api_enabled: false,
             permission_mode: "request_approval".into(),
             capabilities: vec![],

@@ -8,7 +8,7 @@ use crate::core::{
     config::BridgeConfig,
     exec_runtime::{
         ApprovalActor, ApprovalDecision, ApprovalEvent, ApprovalView, AuditSink, ExecRuntime,
-        RecentExecView, SessionGrantView, TimedGrantTier, TimedGrantView,
+        FullControlView, RecentExecView, SessionGrantView, TimedGrantTier, TimedGrantView,
     },
     remote_approval::{
         IssuedPairingCode, RemoteApprovalMode, RemoteApprovalRuntime, RemoteApprovalSnapshot,
@@ -17,8 +17,8 @@ use crate::core::{
     token,
 };
 use crate::profile::{
-    DesktopState, DeviceNameUpdate, Language, ProviderKind, ProviderSettings, RuntimeProfile,
-    valid_device_name,
+    DesktopState, DeviceNameUpdate, FullControlMode, Language, ProviderKind, ProviderSettings,
+    RuntimeProfile, valid_device_name,
 };
 use crate::tunnel::{
     Health, TunnelManager, TunnelObservation, TunnelStatus, observe_tailscale_target,
@@ -35,6 +35,31 @@ use tokio::sync::{Mutex, watch};
 
 fn supervisor_interval(failures: u32) -> Duration {
     Duration::from_secs(15 << failures.saturating_sub(1).min(3))
+}
+
+/// 把持久化的「完全控制」设置换算为运行时状态（24 小时档过期视为关闭）。
+fn full_control_runtime_state(desktop: &DesktopState) -> (bool, Option<Instant>, Option<u64>) {
+    if !desktop.full_control_enabled {
+        return (false, None, None);
+    }
+    match desktop.full_control_mode {
+        FullControlMode::Always => (true, None, None),
+        FullControlMode::Hours24 => {
+            let deadline_ms = desktop
+                .full_control_enabled_at_ms
+                .saturating_add(24 * 60 * 60 * 1000);
+            let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+            if deadline_ms <= now_ms {
+                (false, None, Some(deadline_ms))
+            } else {
+                (
+                    true,
+                    Some(Instant::now() + Duration::from_millis(deadline_ms - now_ms)),
+                    Some(deadline_ms),
+                )
+            }
+        }
+    }
 }
 
 struct Runtime {
@@ -74,6 +99,7 @@ pub struct Snapshot {
     pub pending_approvals: Vec<ApprovalView>,
     pub exec_sessions: Vec<SessionGrantView>,
     pub timed_grants: Vec<TimedGrantView>,
+    pub full_control: FullControlView,
     pub recent_execs: Vec<RecentExecView>,
     pub remote_approval: RemoteApprovalSnapshot,
     pub fresh_setup: bool,
@@ -210,6 +236,7 @@ impl ServiceController {
         );
         api.attach_access(access.clone());
         api.set_legacy_api_enabled(desktop.legacy_api_enabled);
+        api.set_screen_share_enabled(desktop.screen_share_enabled);
         desktop.exec_enabled &= cfg!(windows);
         desktop.remote_approval_enabled &= cfg!(windows);
         let exec = ExecRuntime::new(&profile.home, desktop.exec_enabled, access.clone());
@@ -221,6 +248,10 @@ impl ServiceController {
             desktop.remote_approval_mode,
         );
         exec.set_remote_approval_ttl(remote_approval.is_enabled());
+        {
+            let (active, deadline, deadline_ms) = full_control_runtime_state(&desktop);
+            exec.set_full_control(active, deadline, deadline_ms);
+        }
         api.attach_remote_approval(remote_approval.clone());
         let logs = Arc::new(Audit::runtime(profile.home.join("server.log")));
         if let Some(err) = remote_approval_err {
@@ -338,6 +369,7 @@ impl ServiceController {
             pending_approvals: self.exec.pending_approvals(),
             exec_sessions: self.exec.active_sessions(),
             timed_grants: self.exec.active_timed_grants(),
+            full_control: self.exec.full_control_view(),
             recent_execs: self.exec.recent_executions(),
             remote_approval: self.remote_approval.snapshot(),
             setup_error,
@@ -1610,6 +1642,53 @@ impl ServiceController {
         self.remote_approval.clear_pin()?;
         self.logs
             .runtime_entry("info", "已移除跨设备远程审批独立 PIN");
+        Ok(())
+    }
+
+    /// 「完全控制」总开关（仅桌面端命令可调用）：持久化到 DesktopState 并同步到
+    /// 命令执行运行时。开启后命令免审批、非沙箱直接执行；关闭立即恢复逐条审批。
+    pub fn set_full_control(&self, enabled: bool, mode: FullControlMode) -> Result<(), String> {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        self.update_desktop(|state| {
+            state.full_control_enabled = enabled;
+            if enabled {
+                state.full_control_mode = mode;
+                state.full_control_enabled_at_ms = now_ms;
+            }
+            Ok(true)
+        })?;
+        let (active, deadline, deadline_ms) = full_control_runtime_state(&self.desktop_state());
+        self.exec.set_full_control(active, deadline, deadline_ms);
+        self.logs.runtime_entry(
+            "warning",
+            if active {
+                "已在本机开启「完全控制」：命令免审批并以非沙箱方式直接执行，关闭开关或到期后恢复逐条审批"
+            } else {
+                "已关闭「完全控制」：恢复逐条审批"
+            },
+        );
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    /// 「允许远程看屏幕」开关（仅桌面端命令可调用）：持久化到 DesktopState 并同步到
+    /// API 运行时。开启后持有 agent 令牌的 Muse 可经 GET /agent/v1/screen 即时抓取
+    /// 本机屏幕截图（每次抓图写入审计）；完全控制生效期间同样放行。
+    pub fn set_screen_share_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.update_desktop(|state| {
+            state.screen_share_enabled = enabled;
+            Ok(true)
+        })?;
+        self.api.set_screen_share_enabled(enabled);
+        if enabled {
+            self.logs.runtime_entry(
+                "warning",
+                "已在本机开启「允许远程看屏幕」：Muse 可即时抓取本机屏幕截图，每次抓图都会记入审计",
+            );
+        } else {
+            self.logs.runtime_entry("info", "已关闭「允许远程看屏幕」");
+        }
+        self.status.send_modify(|_| {});
         Ok(())
     }
 

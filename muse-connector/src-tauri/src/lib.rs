@@ -230,6 +230,21 @@ fn revoke_all_timed_auto_approve(abort_running: bool, state: tauri::State<'_, Se
     state.revoke_all_timed_auto_approve(abort_running)
 }
 #[tauri::command]
+fn set_full_control(
+    enabled: bool,
+    mode: crate::profile::FullControlMode,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.set_full_control(enabled, mode)
+}
+#[tauri::command]
+fn set_screen_share_enabled(
+    enabled: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.set_screen_share_enabled(enabled)
+}
+#[tauri::command]
 fn open_legacy_token(
     app: tauri::AppHandle,
     state: tauri::State<'_, Services>,
@@ -1124,6 +1139,8 @@ pub fn run() {
             revoke_agent_token,
             revoke_all_agent_tokens,
             set_exec_enabled,
+            set_full_control,
+            set_screen_share_enabled,
             set_legacy_api_enabled,
             resolve_exec_approval,
             revoke_exec_sessions,
