@@ -9,7 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import type { Confirmation } from "@/components/feedback";
-import type { BridgeModel } from "@/lib/use-bridge";
+import type { BridgeModel, FullControlMode } from "@/lib/use-bridge";
 
 const SESSIONS_PAGE_SIZE = 6;
 
@@ -45,6 +45,10 @@ export default function Roots({
   const [now, setNow] = useState(() => Date.now());
   const snapshot = bridge.snapshot;
   const timedGrants = snapshot?.timed_grants ?? [];
+  const fullControl = snapshot?.full_control ?? { active: false, deadline_ms: null };
+  const screenShareEnabled = snapshot?.desktop.screen_share_enabled ?? false;
+  const [fcModeChoice, setFcModeChoice] = useState<FullControlMode | null>(null);
+  const fcMode: FullControlMode = fcModeChoice ?? snapshot?.desktop.full_control_mode ?? "hours_24";
   const totalSessionPages = Math.max(1, Math.ceil((snapshot?.exec_sessions.length ?? 0) / SESSIONS_PAGE_SIZE));
 
   useEffect(() => {
@@ -52,11 +56,11 @@ export default function Roots({
   }, [totalSessionPages]);
 
   useEffect(() => {
-    if (timedGrants.length === 0) return;
+    if (timedGrants.length === 0 && !(fullControl.active && fullControl.deadline_ms)) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [timedGrants.length]);
+  }, [timedGrants.length, fullControl.active, fullControl.deadline_ms]);
 
   if (!snapshot) return null;
 
@@ -310,6 +314,146 @@ export default function Roots({
                   </div>
                 </>
               ) : null}
+
+              {/* 4. Full control master switch (local desktop only) */}
+              {execEnabled ? (
+                <>
+                  <Separator />
+                  <div className="flex flex-col gap-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label htmlFor="full-control-switch" className="text-sm font-medium text-foreground">
+                            {t("完全控制")}
+                          </label>
+                          <Badge variant="outline" className="border-status-error text-status-error">
+                            {t("最高权限")}
+                          </Badge>
+                          {fullControl.active ? (
+                            <Badge variant="outline" className="border-status-warning text-status-warning">
+                              {fullControl.deadline_ms
+                                ? t("生效中 · 剩余 {0}", formatRemaining(fullControl.deadline_ms - now))
+                                : t("生效中")}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <p className="text-caption text-muted-foreground">
+                          {t("开启后，Muse 的全部命令（包括删除文件等高风险命令）不再逐条审批，直接以非沙箱方式执行，文件读写删移也不受沙箱目录限制，远程开关机也会直接执行；Muse 还能注入鼠标键盘操作这台电脑的界面（远程操控），并可随时查看屏幕。相当于把这台电脑交给 Muse 远程操作，只能在这一台电脑上开启或关闭，请只在确实需要时使用。")}
+                        </p>
+                      </div>
+                      <Switch
+                        id="full-control-switch"
+                        checked={fullControl.active}
+                        disabled={busy}
+                        onCheckedChange={(next) => {
+                          if (next) {
+                            confirm({
+                              title: t("开启完全控制？"),
+                              description: t("开启后，Muse 的全部命令（包括删除等高风险命令）将不再逐条审批、直接以非沙箱方式执行，Muse 还能远程操控这台电脑的鼠标键盘并查看屏幕。确定要开启吗？"),
+                              action: t("开启完全控制"),
+                              execute: async () =>
+                                (
+                                  await bridge.run(
+                                    t("正在开启完全控制"),
+                                    "set_full_control",
+                                    { enabled: true, mode: fcMode },
+                                    t("完全控制已开启"),
+                                  )
+                                ).ok,
+                            });
+                          } else {
+                            void bridge.run(
+                              t("正在关闭完全控制"),
+                              "set_full_control",
+                              { enabled: false, mode: fcMode },
+                              t("完全控制已关闭，恢复逐条审批"),
+                            );
+                          }
+                        }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2" role="radiogroup" aria-label={t("完全控制有效期")}>
+                      {([
+                        { key: "hours_24", label: "24 小时后自动关" },
+                        { key: "always", label: "一直开（手动关）" },
+                      ] as const).map(({ key, label }) => (
+                        <label key={key} className="flex cursor-pointer items-center gap-2.5 rounded-md border px-3 py-2 text-sm text-foreground transition-[border-color,background-color] hover:border-ring/70 has-checked:border-foreground/50 has-checked:bg-accent/50 has-disabled:cursor-not-allowed">
+                          <input
+                            type="radio"
+                            name="full-control-mode"
+                            value={key}
+                            checked={fcMode === key}
+                            disabled={busy}
+                            className="shrink-0 accent-primary focus-visible:outline focus-visible:outline-ring"
+                            onChange={() => {
+                              setFcModeChoice(key);
+                              if (fullControl.active) {
+                                void bridge.run(
+                                  t("正在更新完全控制"),
+                                  "set_full_control",
+                                  { enabled: true, mode: key },
+                                  t("完全控制有效期已更新"),
+                                );
+                              }
+                            }}
+                          />
+                          <span>{t(label)}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : null}
+
+              {/* 5. Remote screen viewing switch (local desktop only) */}
+              <>
+                <Separator />
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                    <label htmlFor="screen-share-switch" className="text-sm font-medium text-foreground">
+                      {t("允许远程看屏幕")}
+                    </label>
+                    <p className="text-caption text-muted-foreground">
+                      {t("开启后，Muse 可以通过接口随时截取这台电脑当前屏幕的一张截图（只在请求时即时抓取，不录像、不保存录像），每次抓图都会记入审计日志。只能在这一台电脑上开启或关闭；「完全控制」生效期间同样允许看屏幕。")}
+                    </p>
+                    {fullControl.active ? (
+                      <p className="text-caption text-status-warning">
+                        {t("完全控制生效中，已允许看屏幕")}
+                      </p>
+                    ) : null}
+                  </div>
+                  <Switch
+                    id="screen-share-switch"
+                    checked={screenShareEnabled}
+                    disabled={busy}
+                    onCheckedChange={(next) => {
+                      if (next) {
+                        confirm({
+                          title: t("开启远程看屏幕？"),
+                          description: t("开启后，Muse 可以随时截取这台电脑的屏幕截图（仅截图，不含远程操控）。确定要开启吗？"),
+                          action: t("开启远程看屏幕"),
+                          execute: async () =>
+                            (
+                              await bridge.run(
+                                t("正在开启远程看屏幕"),
+                                "set_screen_share_enabled",
+                                { enabled: true },
+                                t("远程看屏幕已开启"),
+                              )
+                            ).ok,
+                        });
+                      } else {
+                        void bridge.run(
+                          t("正在关闭远程看屏幕"),
+                          "set_screen_share_enabled",
+                          { enabled: false },
+                          t("远程看屏幕已关闭"),
+                        );
+                      }
+                    }}
+                  />
+                </div>
+              </>
             </CardContent>
           </Card>
 
