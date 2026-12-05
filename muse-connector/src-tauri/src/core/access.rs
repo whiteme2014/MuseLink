@@ -112,11 +112,8 @@ impl AccessPolicy {
         development_home: Option<&Path>,
     ) -> Result<(), &'static str> {
         let grants = [self.search, self.read, self.write];
-        if self.mode == ScopeMode::Folders && grants.contains(&GrantScope::AllLocal) {
-            return Err("全盘访问需要选择管理本机磁盘");
-        }
         if let Some(disks) = &self.disks {
-            if self.mode != ScopeMode::Full || !grants.contains(&GrantScope::AllLocal) {
+            if !grants.contains(&GrantScope::AllLocal) {
                 return Err("选择指定磁盘需要至少一项操作使用磁盘授权");
             }
             if disks.is_empty()
@@ -179,7 +176,7 @@ impl AccessPolicy {
     ) -> Option<&'a BTreeMap<String, PathBuf>> {
         match self.grant(operation) {
             GrantScope::Folders => Some(&self.roots),
-            GrantScope::AllLocal if self.mode == ScopeMode::Full => Some(local_roots),
+            GrantScope::AllLocal => Some(local_roots),
             _ => None,
         }
     }

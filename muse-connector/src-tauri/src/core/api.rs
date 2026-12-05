@@ -37,7 +37,9 @@ use super::agent_tokens::{AgentPrincipal, IdentityUpdateError};
 use super::audit::{Audit, AuditEntry, now_iso};
 use super::config::BridgeConfig;
 use super::exec_policy::ExecRequest;
-use super::exec_runtime::{ExecJobStatus, ExecRuntime, ExecSubmitError, MAX_STATUS_WAIT_MS};
+use super::exec_runtime::{
+    ExecJobStatus, ExecRuntime, ExecSubmitError, MAX_STATUS_WAIT_MS, PowerAction,
+};
 use super::handle;
 use super::path_guard;
 use super::remote_approval::RemoteApprovalRuntime;
@@ -195,6 +197,7 @@ struct Inner {
     file_commits: RwLock<()>,
     token_update: RwLock<()>,
     legacy_enabled: AtomicBool,
+    screen_share_enabled: AtomicBool,
     audit: Audit,
     options: ApiOptions,
     rate: Mutex<HashMap<String, (Instant, u64)>>,
@@ -231,6 +234,7 @@ impl ApiState {
                     file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
+                    screen_share_enabled: AtomicBool::new(false),
                     audit,
                     options: ApiOptions::default(),
                     rate: Mutex::new(HashMap::new()),
@@ -267,6 +271,7 @@ impl ApiState {
                     file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
+                    screen_share_enabled: AtomicBool::new(false),
                     audit,
                     options,
                     rate: Mutex::new(HashMap::new()),
@@ -297,6 +302,14 @@ impl ApiState {
     }
     pub fn set_legacy_api_enabled(&self, enabled: bool) {
         self.inner.legacy_enabled.store(enabled, Ordering::Relaxed);
+    }
+    pub fn screen_share_enabled(&self) -> bool {
+        self.inner.screen_share_enabled.load(Ordering::Relaxed)
+    }
+    pub fn set_screen_share_enabled(&self, enabled: bool) {
+        self.inner
+            .screen_share_enabled
+            .store(enabled, Ordering::Relaxed);
     }
     pub fn read_only(&self) -> bool {
         self.inner.config.read().unwrap().read_only
@@ -720,6 +733,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/exec", post(agent_exec_submit))
         .route("/exec/{job_id}", get(agent_exec_status))
         .route("/exec/{job_id}/cancel", post(agent_exec_cancel))
+        .route("/system/reboot", post(agent_system_reboot))
+        .route("/system/shutdown", post(agent_system_shutdown))
+        .route("/screen", get(agent_screen))
+        .route("/input", post(agent_input))
         .route("/device-name/confirm", post(confirm_device_name))
         .route("/client/identity", post(agent_client_identity))
         .fallback(not_found)
@@ -945,6 +962,165 @@ async fn agent_metadata(
         {
             Some(body) => respond(&state, &parts, 200, body, true, None, None, None),
             None => access_denied(&state, &parts),
+        }
+    })
+    .await
+}
+
+async fn agent_screen(State(state): State<ApiState>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    let max_width = query_map(parts.uri.query())
+        .get("max_width")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|w| *w > 0)
+        .map(|w| w.min(3840))
+        .unwrap_or(1920);
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        if let Some(response) = get_auth_failure(&state, &parts) {
+            return response;
+        }
+        let Some(_principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        // 看屏幕是隐私能力：只认本机桌面端打开的「允许远程看屏幕」开关，或生效中的
+        // 「完全控制」（其语义本就涵盖远程查看）；agent 令牌没有任何开启它的接口。
+        let full_control = state
+            .inner
+            .exec
+            .get()
+            .is_some_and(|exec| exec.full_control_active(Instant::now()));
+        if !state.screen_share_enabled() && !full_control {
+            return respond(
+                &state,
+                &parts,
+                403,
+                json!({"error": "screen_share_disabled", "message": "remote screen viewing is disabled on this computer"}),
+                true,
+                None,
+                None,
+                None,
+            );
+        }
+        match super::screen::capture_jpeg(max_width) {
+            Ok(shot) => {
+                record_response(
+                    &state,
+                    &parts,
+                    200,
+                    true,
+                    None,
+                    None,
+                    Some(shot.jpeg.len() as u64),
+                    None,
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-screen-width", shot.width.to_string())
+                    .header("x-screen-height", shot.height.to_string())
+                    .body(Body::from(shot.jpeg))
+                    .unwrap()
+            }
+            Err(message) => respond(
+                &state,
+                &parts,
+                501,
+                json!({"error": "screen_capture_unavailable", "message": message}),
+                true,
+                None,
+                None,
+                None,
+            ),
+        }
+    })
+    .await
+}
+
+async fn agent_input(State(state): State<ApiState>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match post_gate_limited(&state, &parts, body, MAX_METADATA_REQUEST_BYTES).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        let Some(_principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        // 输入注入等于把手放到主人的鼠标键盘上：只认「完全控制」，不设独立开关；
+        // 完全控制关着一律拒绝，而完全控制本身只能在本机桌面端切换。
+        let full_control = state
+            .inner
+            .exec
+            .get()
+            .is_some_and(|exec| exec.full_control_active(Instant::now()));
+        if !full_control {
+            return respond(
+                &state,
+                &parts,
+                403,
+                json!({"error": "full_control_required", "message": "remote input injection requires Full Control to be enabled on this computer"}),
+                true,
+                None,
+                None,
+                None,
+            );
+        }
+        let invalid = |state: &ApiState, parts: &axum::http::request::Parts, message: String| {
+            respond(
+                state,
+                parts,
+                400,
+                json!({"error": "invalid_actions", "message": message}),
+                true,
+                None,
+                None,
+                None,
+            )
+        };
+        let actions: Vec<super::input::InputAction> = match body.get("actions") {
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(actions) => actions,
+                Err(error) => return invalid(&state, &parts, error.to_string()),
+            },
+            None => return invalid(&state, &parts, "missing \"actions\" array".to_string()),
+        };
+        match super::input::inject(&actions) {
+            Ok(applied) => respond(
+                &state,
+                &parts,
+                200,
+                json!({"ok": true, "applied": applied}),
+                true,
+                None,
+                None,
+                None,
+            ),
+            Err(super::input::InjectError::Invalid(message)) => {
+                invalid(&state, &parts, message)
+            }
+            Err(super::input::InjectError::Unavailable(message)) => respond(
+                &state,
+                &parts,
+                501,
+                json!({"error": "input_unavailable", "message": message}),
+                true,
+                None,
+                None,
+                None,
+            ),
+            Err(super::input::InjectError::Failed(message)) => respond(
+                &state,
+                &parts,
+                500,
+                json!({"error": "input_failed", "message": message}),
+                true,
+                None,
+                None,
+                None,
+            ),
         }
     })
     .await
@@ -1596,6 +1772,81 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 );
                 response
             }
+            Err(ExecSubmitError::Disabled) => respond(
+                &state,
+                &parts,
+                403,
+                json!({"error": "exec_disabled", "message": "command execution is disabled"}),
+                true,
+                None,
+                None,
+                None,
+            ),
+            Err(ExecSubmitError::Forbidden(message)) => respond(
+                &state,
+                &parts,
+                403,
+                json!({"error": message}),
+                true,
+                None,
+                None,
+                None,
+            ),
+            Err(ExecSubmitError::Invalid(message)) => respond(
+                &state,
+                &parts,
+                400,
+                json!({"error": message}),
+                true,
+                None,
+                None,
+                None,
+            ),
+            Err(ExecSubmitError::Busy) => respond(
+                &state,
+                &parts,
+                429,
+                json!({"error": "too many commands running; retry shortly"}),
+                true,
+                None,
+                None,
+                None,
+            ),
+        }
+    })
+    .await
+}
+
+async fn agent_system_reboot(State(state): State<ApiState>, request: Request) -> Response {
+    agent_system_power(state, request, PowerAction::Reboot).await
+}
+
+async fn agent_system_shutdown(State(state): State<ApiState>, request: Request) -> Response {
+    agent_system_power(state, request, PowerAction::Shutdown).await
+}
+
+/// 远程电源动作：与命令执行共用同一套令牌鉴权、审批与审计。完全控制开启时
+/// 免审批直接执行；关闭时先产生一条高风险审批，批准后才真正执行 shutdown。
+async fn agent_system_power(state: ApiState, request: Request, action: PowerAction) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(response) = post_gate_limited(&state, &parts, body, MAX_METADATA_REQUEST_BYTES).await
+    {
+        return response;
+    }
+    let Some(exec) = state.inner.exec.get().cloned() else {
+        return post_failure(&state, &parts, 403, "exec_disabled", true).await;
+    };
+    let client = client_of(&parts);
+    blocking_response(state.inner.file_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let Some(guard) = _guard else {
+            return json_resp(403, &json!({"error":"command execution unavailable"}));
+        };
+        match exec.submit_power_action(&principal, action, guard, &client) {
+            Ok((code, view)) => exec_no_store_response(code, &view),
             Err(ExecSubmitError::Disabled) => respond(
                 &state,
                 &parts,
@@ -3425,6 +3676,125 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"disk");
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn agent_screen_requires_local_switch_or_full_control() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-screen-test-{}", token::generate()));
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        profile.initialize_development().unwrap();
+        let (access, error) = AccessRuntime::open(&profile);
+        assert_eq!(error, None);
+        e.state.attach_access(access.clone());
+        let fixture = home.join("files");
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("fixture".into(), fixture.clone())].into(),
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.save(policy, false).unwrap();
+        let key = access.issue_agent_token(|_| {}).unwrap();
+
+        // 无令牌 → 401；开关未开 → 403。
+        let (code, _, _) = call(&e.app, "GET", "/agent/v1/screen", None, "").await;
+        assert_eq!(code, 401);
+        let (code, body, _) = call(&e.app, "GET", "/agent/v1/screen", Some(&key), "").await;
+        assert_eq!(code, 403);
+        assert_eq!(body["error"], "screen_share_disabled");
+
+        // 打开开关后越过 403 门槛：非 Windows 构建没有抓图实现 → 501。
+        e.state.set_screen_share_enabled(true);
+        #[cfg(not(windows))]
+        {
+            let (code, body, _) = call(&e.app, "GET", "/agent/v1/screen", Some(&key), "").await;
+            assert_eq!(code, 501);
+            assert_eq!(body["error"], "screen_capture_unavailable");
+        }
+
+        // 关掉开关、改由完全控制放行：同样越过 403 门槛。
+        e.state.set_screen_share_enabled(false);
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        exec.set_full_control(true, None, None);
+        e.state.attach_exec(exec);
+        #[cfg(not(windows))]
+        {
+            let (code, _, _) = call(&e.app, "GET", "/agent/v1/screen", Some(&key), "").await;
+            assert_eq!(code, 501);
+        }
+
+        // 每次请求（含被拒与抓图尝试）都写入审计，且不泄露令牌原文。
+        let audit = std::fs::read_to_string(&e.state.paths().audit).unwrap();
+        assert!(audit.contains(r#""endpoint":"/agent/v1/screen""#));
+        assert!(!audit.contains(&key));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn agent_input_requires_full_control() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-input-test-{}", token::generate()));
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        profile.initialize_development().unwrap();
+        let (access, error) = AccessRuntime::open(&profile);
+        assert_eq!(error, None);
+        e.state.attach_access(access.clone());
+        let fixture = home.join("files");
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("fixture".into(), fixture.clone())].into(),
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.save(policy, false).unwrap();
+        let key = access.issue_agent_token(|_| {}).unwrap();
+        let payload = json!({"actions": [{"type": "key", "keys": "enter"}]}).to_string();
+
+        // 无令牌 → 401；完全控制未开 → 403。
+        let (code, _, _) = call(&e.app, "POST", "/agent/v1/input", None, &payload).await;
+        assert_eq!(code, 401);
+        let (code, body, _) = call(&e.app, "POST", "/agent/v1/input", Some(&key), &payload).await;
+        assert_eq!(code, 403);
+        assert_eq!(body["error"], "full_control_required");
+
+        // 开完全控制后越过门控：非法动作 → 400；合法动作在非 Windows 上 → 501。
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        exec.set_full_control(true, None, None);
+        e.state.attach_exec(exec);
+        let bad = json!({"actions": [{"type": "key", "keys": "ctrl+banana"}]}).to_string();
+        let (code, body, _) = call(&e.app, "POST", "/agent/v1/input", Some(&key), &bad).await;
+        assert_eq!(code, 400);
+        assert_eq!(body["error"], "invalid_actions");
+        #[cfg(not(windows))]
+        {
+            let (code, body, _) =
+                call(&e.app, "POST", "/agent/v1/input", Some(&key), &payload).await;
+            assert_eq!(code, 501);
+            assert_eq!(body["error"], "input_unavailable");
+        }
+
+        // 每次调用（含被拒）都写入审计，且不泄露令牌原文。
+        let audit = std::fs::read_to_string(&e.state.paths().audit).unwrap();
+        assert!(audit.contains(r#""endpoint":"/agent/v1/input""#));
+        assert!(!audit.contains(&key));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]

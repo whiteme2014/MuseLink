@@ -2259,7 +2259,7 @@ fn has_agent_grant(policy: &AccessPolicy) -> bool {
                 .roots
                 .keys()
                 .any(|alias| policy.permits_folder(alias, operation)),
-            GrantScope::AllLocal => policy.mode == ScopeMode::Full,
+            GrantScope::AllLocal => true,
         })
 }
 

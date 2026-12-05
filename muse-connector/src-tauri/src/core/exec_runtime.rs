@@ -14,7 +14,7 @@ use super::access_runtime::AccessRuntime;
 use super::agent_tokens::AgentPrincipal;
 use super::audit::{Audit, AuditEntry, now_iso};
 use super::exec_policy::{
-    ExecMode, ExecRequest, RiskTier, ValidatedExec, evaluate, validate_request,
+    DEFAULT_WAIT_MS, ExecMode, ExecRequest, RiskTier, ValidatedExec, evaluate, validate_request,
 };
 use super::token;
 
@@ -22,8 +22,9 @@ const MAX_CONCURRENT_RUNNING: usize = 4;
 const MAX_RETAINED_JOBS: usize = 64;
 const MAX_RECENT_EXECS: usize = 30;
 const JOB_RETENTION: Duration = Duration::from_secs(15 * 60);
-pub(crate) const APPROVAL_TTL_LOCAL_SECS: u64 = 180;
-pub(crate) const APPROVAL_TTL_REMOTE_SECS: u64 = 180;
+/// 审批有效期：本机与远程统一 30 分钟，给跨设备远程审批留足操作时间。
+pub(crate) const APPROVAL_TTL_LOCAL_SECS: u64 = 30 * 60;
+pub(crate) const APPROVAL_TTL_REMOTE_SECS: u64 = 30 * 60;
 pub(crate) const MIN_TIMED_GRANT_SECS: u64 = 60;
 pub(crate) const MAX_TIMED_GRANT_SECS: u64 = 24 * 60 * 60;
 const SESSION_TTL: Duration = Duration::from_secs(4 * 60 * 60);
@@ -517,11 +518,49 @@ fn bump_state(tx: &tokio::sync::watch::Sender<u64>) {
     tx.send_modify(|seq| *seq = seq.wrapping_add(1));
 }
 
+#[derive(Clone, Copy, Default)]
+struct FullControlState {
+    active: bool,
+    deadline: Option<Instant>,
+    deadline_ms: Option<u64>,
+}
+
+/// 「完全控制」总开关的运行时视图（开关只能在本机桌面端切换）。
+#[derive(Clone, Debug, Serialize)]
+pub struct FullControlView {
+    pub active: bool,
+    pub deadline_ms: Option<u64>,
+}
+
+/// 经 agent API 触发的本机电源动作（以非沙箱方式由应用进程执行系统 shutdown）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PowerAction {
+    Reboot,
+    Shutdown,
+}
+
+impl PowerAction {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Reboot => "shutdown /r /t 5",
+            Self::Shutdown => "shutdown /s /t 5",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Reboot => "远程请求：重启本机（5 秒后执行，可用 shutdown /a 取消）",
+            Self::Shutdown => "远程请求：关闭本机（5 秒后执行，可用 shutdown /a 取消）",
+        }
+    }
+}
+
 pub(crate) struct ExecRuntime {
     access: Arc<AccessRuntime>,
     temp_root: PathBuf,
     enabled: RwLock<bool>,
     approval_ttl_secs: AtomicU64,
+    full_control: RwLock<FullControlState>,
     state: Mutex<State>,
     audit: OnceLock<AuditHandle>,
     notifier: OnceLock<Arc<dyn Fn(ApprovalEvent) + Send + Sync>>,
@@ -596,6 +635,7 @@ impl ExecRuntime {
             temp_root: home.join("exec-tmp"),
             enabled: RwLock::new(initial_enabled),
             approval_ttl_secs: AtomicU64::new(APPROVAL_TTL_LOCAL_SECS),
+            full_control: RwLock::new(FullControlState::default()),
             state: Mutex::new(State::default()),
             audit: OnceLock::new(),
             notifier: OnceLock::new(),
@@ -616,6 +656,36 @@ impl ExecRuntime {
 
     pub(crate) fn approval_ttl(&self) -> Duration {
         Duration::from_secs(self.approval_ttl_secs.load(Ordering::Acquire))
+    }
+
+    /// 由桌面端「完全控制」开关驱动：开启后所有命令（含 Always 档高风险命令）
+    /// 免审批直接执行并强制非沙箱运行；关闭后立即恢复逐条审批。
+    pub(crate) fn set_full_control(
+        &self,
+        active: bool,
+        deadline: Option<Instant>,
+        deadline_ms: Option<u64>,
+    ) {
+        *self.full_control.write().unwrap() = FullControlState {
+            active,
+            deadline,
+            deadline_ms,
+        };
+        self.bump_external_event();
+    }
+
+    pub(crate) fn full_control_active(&self, now: Instant) -> bool {
+        let state = self.full_control.read().unwrap();
+        state.active && state.deadline.is_none_or(|d| d > now)
+    }
+
+    pub(crate) fn full_control_view(&self) -> FullControlView {
+        let now = Instant::now();
+        let state = self.full_control.read().unwrap();
+        FullControlView {
+            active: state.active && state.deadline.is_none_or(|d| d > now),
+            deadline_ms: state.deadline_ms,
+        }
     }
 
     pub(crate) fn subscribe_events(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -1206,7 +1276,7 @@ impl ExecRuntime {
         if !self.access.principal_can_exec(principal) {
             return Err(ExecSubmitError::Disabled);
         }
-        let validated = validate_request(request).map_err(ExecSubmitError::Invalid)?;
+        let mut validated = validate_request(request).map_err(ExecSubmitError::Invalid)?;
 
         let (workspace_dir, sensitive_workspace) =
             authorized_workspace_for(&self.access, principal, &validated.root, &validated.cwd_rel)?;
@@ -1237,9 +1307,12 @@ impl ExecRuntime {
             if state.running_count() >= MAX_CONCURRENT_RUNNING {
                 return Err(ExecSubmitError::Busy);
             }
-            match verdict.tier {
-                RiskTier::Auto => AutoDecision::Auto("auto", None),
-                RiskTier::Session => {
+            match (self.full_control_active(now), verdict.tier) {
+                (true, _) => {
+                    AutoDecision::Auto("full_control", Some("full_control:desktop".to_owned()))
+                }
+                (false, RiskTier::Auto) => AutoDecision::Auto("auto", None),
+                (false, RiskTier::Session) => {
                     if state
                         .sessions
                         .get(&session_key)
@@ -1276,7 +1349,7 @@ impl ExecRuntime {
                         AutoDecision::NeedsApproval
                     }
                 }
-                RiskTier::Always => {
+                (false, RiskTier::Always) => {
                     if let Some(grant) = state
                         .timed_grants
                         .get(&principal.token_id)
@@ -1387,6 +1460,11 @@ impl ExecRuntime {
             AutoDecision::Auto(source, actor) => (source, actor),
         };
 
+        // 完全控制开启时强制非沙箱执行，文件读写删移不再受沙箱工作区写限制约束。
+        if approval_source == "full_control" {
+            validated.unsandboxed = true;
+        }
+
         // 自动放行（Tier 1、命中本会话已允许项目，或命中限时免审批窗口）
         let display_command = verdict.display_command.clone();
         let record = JobRecord {
@@ -1464,6 +1542,71 @@ impl ExecRuntime {
         let view = self.get_job_for(&principal.token_id, &job_id).unwrap();
         let status_code = if view.status.is_terminal() { 200 } else { 202 };
         Ok((status_code, view))
+    }
+
+    /// 远程电源动作（重启 / 关机）：复用命令执行的审批与审计通道，以非沙箱方式
+    /// 由应用进程执行系统 shutdown（自带 5 秒取消窗口）。完全控制开启时免审批
+    /// 直接执行；关闭时与高风险命令一样走单次审批。
+    pub(crate) fn submit_power_action(
+        self: &Arc<Self>,
+        principal: &AgentPrincipal,
+        action: PowerAction,
+        guard: std::sync::RwLockReadGuard<'_, ()>,
+        client: &str,
+    ) -> Result<(u16, ExecJobView), ExecSubmitError> {
+        let (root, cwd) = self
+            .power_workspace(principal)
+            .ok_or(ExecSubmitError::Forbidden(ERR_NOT_AUTHORIZED))?;
+        let request = ExecRequest {
+            root,
+            cwd: Some(cwd),
+            mode: ExecMode::Cmd,
+            program: None,
+            args: Vec::new(),
+            command: Some(action.command().to_owned()),
+            reason: Some(action.reason().to_owned()),
+            unsandboxed: true,
+            timeout_sec: Some(30),
+            wait_ms: Some(DEFAULT_WAIT_MS),
+        };
+        self.submit(principal, request, guard, client)
+    }
+
+    /// 为电源动作挑一个已授权的执行工作区（命令本身不读写该目录，仅借道校验）。
+    fn power_workspace(&self, principal: &AgentPrincipal) -> Option<(String, String)> {
+        let write_roots = self
+            .access
+            .agent_roots_for(principal, Operation::Write)
+            .unwrap_or_default();
+        let read_roots = self
+            .access
+            .agent_roots_for(principal, Operation::Read)
+            .unwrap_or_default();
+        for (alias, path) in &write_roots {
+            if read_roots.get(alias) != Some(path) {
+                continue;
+            }
+            if !super::access::is_drive_root(path) {
+                if authorized_workspace_for(&self.access, principal, alias, "").is_ok() {
+                    return Some((alias.clone(), String::new()));
+                }
+                continue;
+            }
+            // 整盘授权时工作区不能落在盘符根目录，取第一个可用的子目录。
+            let Ok(entries) = std::fs::read_dir(path) else {
+                continue;
+            };
+            for entry in entries.flatten().take(64) {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if authorized_workspace_for(&self.access, principal, alias, &name).is_ok() {
+                    return Some((alias.clone(), name));
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn approval_risk(&self, approval_id: &str) -> Option<(RiskTier, bool)> {
