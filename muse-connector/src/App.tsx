@@ -29,8 +29,9 @@ const Roots = lazy(() => import("@/pages/roots"));
 const Logs = lazy(() => import("@/pages/logs"));
 const Settings = lazy(() => import("@/pages/settings"));
 const About = lazy(() => import("@/pages/about"));
+const Chat = lazy(() => import("@/pages/chat"));
 const SetupGuide = lazy(() => import("@/components/setup-guide"));
-const pages = [["overview", "概览"], ["connection", "连接"], ["roots", "文件权限"], ["logs", "日志"], ["settings", "设置"], ["about", "关于"]] as const;
+const pages = [["overview", "概览"], ["chat", "聊天"], ["connection", "连接"], ["roots", "文件权限"], ["logs", "日志"], ["settings", "设置"], ["about", "关于"]] as const;
 const legacyGuidePreference = "muse-connector:setup-in-progress";
 
 function shouldResumeGuide(key: string, useLegacy: boolean) {
@@ -298,7 +299,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
       </Button> : null}
     </header>
     <Tabs value={page} onValueChange={navigate} className="min-h-0 flex-1 gap-0">
-      <nav className="app-shell app-navigation shrink-0" aria-label={t("主导航")}><TabsList className="grid h-10 w-full grid-cols-6">{pages.map(([value, label]) => {
+      <nav className="app-shell app-navigation shrink-0" aria-label={t("主导航")}><TabsList className="grid h-10 w-full grid-cols-7">{pages.map(([value, label]) => {
         const showUpdateDot = value === "about" && updater.hasUpdate;
         const tabTitle = showUpdateDot && updater.result?.version
           ? `${t(label)} · ${t("发现新版本 v{0}", updater.result.version)}`
@@ -318,6 +319,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
           {s?.log_errors?.length ? <Notice title={t("日志未能完整保存")} error>{s.log_errors.map(diagnostic).join(" · ")}</Notice> : null}
           {s ? <>
             <TabsContent value="overview"><Overview bridge={bridge} confirm={confirm} guideVisible={guideVisible} guiding={guiding} guideCanContinue={guideCanContinue} onStartGuide={expandGuide} onOpenConnection={() => navigate("connection", "muse-agent-connection")} onOpenRemoteApproval={() => navigate("roots", "exec-and-remote-approval")} onTestPublicConnection={() => testPublicConnection()} /></TabsContent>
+            <TabsContent value="chat">{page === "chat" ? <Suspense fallback={loadingPage}><Chat suspended={guideVisible || guideSuspended} /></Suspense> : null}</TabsContent>
             {visited.has("connection") ? <TabsContent value="connection" forceMount className="data-[state=inactive]:hidden"><Suspense fallback={loadingPage}><Connection bridge={bridge} deviceName={deviceName} confirm={confirm} guideVisible={guideVisible} guiding={guiding} guideCanContinue={guideCanContinue} onDirtyChange={setConnectionDirty} onStartGuide={expandGuide} onCollapseGuide={dismissGuide} onOpenRemoteApproval={() => navigate("roots", "remote-approval-card")} /></Suspense></TabsContent> : null}
             <TabsContent value="roots">{page === "roots" ? <Suspense fallback={loadingPage}><Roots bridge={bridge} guided={guideVisible && !hasFileGrant(s.file_access)} guiding={guiding} onAccessSaved={expandGuide} confirm={confirm} onManageTokens={() => navigate("connection", "muse-agent-connection")} onOpenConnection={() => navigate("connection", "connection-provider-card")} /></Suspense> : null}</TabsContent>
             {visited.has("logs") ? <TabsContent value="logs" forceMount className="data-[state=inactive]:hidden"><Suspense fallback={loadingPage}><Logs key={s.run_id} bridge={bridge} selected={page === "logs"} /></Suspense></TabsContent> : null}

@@ -1,5 +1,8 @@
 export const english = {
   "概览": "Overview",
+  "聊天": "Chat",
+  "正在打开 Muse 聊天…": "Opening the Muse chat…",
+  "弹窗关闭后聊天页会继续显示": "The chat will come back when the dialog closes",
   "连接": "Connection",
   "文件权限": "File Access",
   "日志": "Logs",
@@ -1194,6 +1197,9 @@ export const english = {
 
 export const japanese: Record<keyof typeof english, string> = {
   "概览": "概要",
+  "聊天": "チャット",
+  "正在打开 Muse 聊天…": "Muse チャットを開いています…",
+  "弹窗关闭后聊天页会继续显示": "ダイアログを閉じるとチャットが再び表示されます",
   "连接": "接続",
   "文件权限": "ファイル権限",
   "日志": "ログ",
@@ -2388,6 +2394,9 @@ export const japanese: Record<keyof typeof english, string> = {
 
 export const korean: Record<keyof typeof english, string> = {
   "概览": "개요",
+  "聊天": "채팅",
+  "正在打开 Muse 聊天…": "Muse 채팅을 여는 중…",
+  "弹窗关闭后聊天页会继续显示": "대화 상자를 닫으면 채팅이 다시 표시됩니다",
   "连接": "연결",
   "文件权限": "파일 권한",
   "日志": "로그",

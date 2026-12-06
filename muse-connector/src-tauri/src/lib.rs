@@ -710,6 +710,40 @@ fn open_tool_setup(tool: String, app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|_| "无法打开帮助页面".into())
 }
 #[tauri::command]
+fn chat_show(app: tauri::AppHandle, x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| "主窗口不存在".to_string())?;
+    let position = tauri::LogicalPosition::new(x, y);
+    let size = tauri::LogicalSize::new(width.max(64.0), height.max(64.0));
+    if let Some(webview) = app.get_webview("chat") {
+        webview.set_position(position).map_err(|e| e.to_string())?;
+        webview.set_size(size).map_err(|e| e.to_string())?;
+        webview.show().map_err(|e| e.to_string())?;
+    } else {
+        let url = tauri::WebviewUrl::External(
+            "https://muse.ai"
+                .parse()
+                .map_err(|_| "聊天地址无效".to_string())?,
+        );
+        window
+            .add_child(
+                tauri::webview::WebviewBuilder::new("chat", url),
+                position,
+                size,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+#[tauri::command]
+fn chat_hide(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(webview) = app.get_webview("chat") {
+        webview.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+#[tauri::command]
 async fn cloudflare_action(
     action: String,
     name: Option<String>,
@@ -1180,6 +1214,8 @@ pub fn run() {
             takeover_legacy,
             restore_legacy,
             open_tool_setup,
+            chat_show,
+            chat_hide,
             cloudflare_action,
             test_public_connection,
             updater::check_updates,

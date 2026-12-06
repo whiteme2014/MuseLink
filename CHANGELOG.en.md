@@ -4,6 +4,12 @@
 
 This changelog tracks feature updates, security hardening, and bug fixes for MuseLink, kept in sync with repository pushes and releases.
 
+## [v0.5.4] - 2026-12-06
+
+### New Features
+- **Built-in Muse chat tab: talk to Muse right inside the connector, no browser needed**: The main navigation gains a **Chat** tab that embeds muse.ai. Sign in once on first open and the session stays signed in; after that, opening the connector and switching to Chat is all it takes to talk to the same Muse on your own account (memory, boards, and scheduled tasks included). The chat web view hides automatically when you switch to another tab or when an approval dialog / setup guide overlay appears, so it never covers a dialog, and it follows the placeholder area when the window is resized or the page scrolls.
+  - `lib.rs` adds the local-UI-only `chat_show` / `chat_hide` commands, hosting the external page in a Tauri child webview (the `unstable` tauri feature is enabled in Cargo.toml); the new frontend `pages/chat.tsx` measures the placeholder and syncs position and size, `App.tsx` grows the navigation to seven tabs and suspends the chat while the guide or a dialog is up, and `messages.ts` gains the zh/en/ja/ko strings. Sign-in and the session are managed by muse.ai itself; the connector stores no account credentials.
+
 ## [v0.5.3] - 2026-12-05
 
 ### New Features
