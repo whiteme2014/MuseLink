@@ -4,6 +4,12 @@
 
 本文件记录 MuseLink / Muse连接器 的功能更新、安全加固与问题修复，随版本发布与推送同步维护。
 
+## [v0.5.5] - 2026-12-07
+
+### 问题修复
+- **修复 Windows 上「聊天」页签一直停在「正在打开 Muse 聊天…」、内嵌页面不出现的问题**：聊天子 Webview 改为异步创建，不再卡在打开的第一步；万一创建失败，页面上会直接显示失败环节与错误原文，不再无声无息地一直转圈。
+  - 根因是 Windows 上在同步 Tauri command 里调用 `Window::add_child` 会触发 Tauri 已知死锁：`lib.rs` 的 `chat_show` / `chat_hide` 改为 async command，实际工作放进 `tauri::async_runtime::spawn_blocking` 执行，创建成功后显式 `show()`；新增全局串行锁（`chat_gate`）串行化 show / hide，消除并发重复创建竞态；各环节错误标注环节名（`add_child` / `set_position` / `set_size` / `show` / `hide`）并原样返回前端。前端 `pages/chat.tsx` 调用失败时不更新尺寸键、下一轮轮询自动重试，加 in-flight 防并发与 `ResizeObserver`，错误经 `console.error` 记录并显示在占位区。
+
 ## [v0.5.4] - 2026-12-06
 
 ### 新增功能

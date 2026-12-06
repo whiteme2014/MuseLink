@@ -4,6 +4,12 @@
 
 이 변경 로그는 MuseLink의 기능 업데이트, 보안 강화 및 버그 수정을 기록하며, 저장소 푸시 및 릴리스와 함께 동기화됩니다.
 
+## [v0.5.5] - 2026-12-07
+
+### 수정됨
+- **Windows에서 「채팅」 탭이 「Muse 채팅을 여는 중…」에서 멈추고 내장 페이지가 나타나지 않던 문제 수정**: 채팅 자식 Webview를 이제 비동기로 생성해 첫 단계에서 멈추지 않습니다. 생성이 실패하면 실패한 단계와 오류 원문이 페이지에 그대로 표시되며, 말없이 계속 도는 일이 없습니다.
+  - 근본 원인은 Windows에서 동기 Tauri 명령 안에서 `Window::add_child`를 호출하면 발생하는 Tauri의 알려진 교착 상태입니다. `lib.rs`의 `chat_show` / `chat_hide`를 async 명령으로 바꾸고 실제 작업을 `tauri::async_runtime::spawn_blocking`에서 실행하며, 생성 후 명시적으로 `show()`를 호출합니다. 전역 직렬 잠금(`chat_gate`)으로 show / hide를 직렬화해 동시 실행 시 중복 생성 경합도 없앴고, 각 단계의 오류에는 단계 이름(`add_child` / `set_position` / `set_size` / `show` / `hide`)을 붙여 프런트엔드에 그대로 반환합니다. 프런트엔드 `pages/chat.tsx`는 실패 시 크기 키를 갱신하지 않아 다음 폴링에서 자동 재시도하고, in-flight 가드와 `ResizeObserver`를 추가했으며 오류는 `console.error`로 기록하고 자리 표시 영역에 표시합니다.
+
 ## [v0.5.4] - 2026-12-06
 
 ### 새 기능

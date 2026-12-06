@@ -709,39 +709,85 @@ fn open_tool_setup(tool: String, app: tauri::AppHandle) -> Result<(), String> {
         .open_url(url, None::<&str>)
         .map_err(|_| "无法打开帮助页面".into())
 }
-#[tauri::command]
-fn chat_show(app: tauri::AppHandle, x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+/// 聊天子 Webview 的串行锁：chat_show / chat_hide 的实际工作都在 spawn_blocking
+/// 线程里持锁执行，避免 Windows 上在同步 command 里调用 Window::add_child 的
+/// 已知死锁（Tauri 官方记录），也防止 show / hide 并发时重复创建子 Webview。
+fn chat_gate() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(()))
+}
+fn chat_show_inner(
+    app: &tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let _guard = chat_gate()
+        .lock()
+        .map_err(|_| "chat_show: 无法取得聊天页状态锁".to_string())?;
     let window = app
         .get_window("main")
-        .ok_or_else(|| "主窗口不存在".to_string())?;
+        .ok_or_else(|| "chat_show: 主窗口不存在".to_string())?;
     let position = tauri::LogicalPosition::new(x, y);
     let size = tauri::LogicalSize::new(width.max(64.0), height.max(64.0));
     if let Some(webview) = app.get_webview("chat") {
-        webview.set_position(position).map_err(|e| e.to_string())?;
-        webview.set_size(size).map_err(|e| e.to_string())?;
-        webview.show().map_err(|e| e.to_string())?;
+        webview
+            .set_position(position)
+            .map_err(|e| format!("chat_show: set_position 失败: {e}"))?;
+        webview
+            .set_size(size)
+            .map_err(|e| format!("chat_show: set_size 失败: {e}"))?;
+        webview
+            .show()
+            .map_err(|e| format!("chat_show: show 失败: {e}"))?;
     } else {
         let url = tauri::WebviewUrl::External(
             "https://muse.ai"
                 .parse()
-                .map_err(|_| "聊天地址无效".to_string())?,
+                .map_err(|_| "chat_show: 聊天地址无效".to_string())?,
         );
-        window
+        let webview = window
             .add_child(
                 tauri::webview::WebviewBuilder::new("chat", url),
                 position,
                 size,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("chat_show: add_child 创建聊天子 Webview 失败: {e}"))?;
+        webview
+            .show()
+            .map_err(|e| format!("chat_show: 创建后 show 失败: {e}"))?;
+    }
+    Ok(())
+}
+fn chat_hide_inner(app: &tauri::AppHandle) -> Result<(), String> {
+    let _guard = chat_gate()
+        .lock()
+        .map_err(|_| "chat_hide: 无法取得聊天页状态锁".to_string())?;
+    if let Some(webview) = app.get_webview("chat") {
+        webview
+            .hide()
+            .map_err(|e| format!("chat_hide: hide 失败: {e}"))?;
     }
     Ok(())
 }
 #[tauri::command]
-fn chat_hide(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(webview) = app.get_webview("chat") {
-        webview.hide().map_err(|e| e.to_string())?;
-    }
-    Ok(())
+async fn chat_show(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || chat_show_inner(&app, x, y, width, height))
+        .await
+        .map_err(|e| format!("chat_show: 后台任务异常: {e}"))?
+}
+#[tauri::command]
+async fn chat_hide(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || chat_hide_inner(&app))
+        .await
+        .map_err(|e| format!("chat_hide: 后台任务异常: {e}"))?
 }
 #[tauri::command]
 async fn cloudflare_action(

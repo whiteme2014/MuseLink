@@ -4,6 +4,12 @@
 
 This changelog tracks feature updates, security hardening, and bug fixes for MuseLink, kept in sync with repository pushes and releases.
 
+## [v0.5.5] - 2026-12-07
+
+### Fixes
+- **Fix the Chat tab stuck on "Opening Muse chat…" on Windows, where the embedded page never appeared**: The chat child webview is now created asynchronously instead of stalling on the very first step; if creation ever fails, the failing step and the raw error are shown right on the page instead of silently spinning forever.
+  - Root cause: calling `Window::add_child` inside a synchronous Tauri command deadlocks on Windows (a known Tauri issue). `chat_show` / `chat_hide` in `lib.rs` are now async commands whose work runs in `tauri::async_runtime::spawn_blocking`, with an explicit `show()` after creation; a new global serial lock (`chat_gate`) serializes show/hide and removes the concurrent duplicate-creation race; errors from each step are labeled with the step name (`add_child` / `set_position` / `set_size` / `show` / `hide`) and returned to the frontend verbatim. In `pages/chat.tsx`, a failed call no longer updates the size key so the next poll retries automatically, an in-flight guard and a `ResizeObserver` were added, and errors are logged via `console.error` and displayed in the placeholder area.
+
 ## [v0.5.4] - 2026-12-06
 
 ### New Features
