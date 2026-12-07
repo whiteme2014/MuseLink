@@ -119,6 +119,14 @@ export function useUpdater(snapshot: Snapshot | null, windowVisible: boolean) {
         };
         if (!mountedRef.current || installingRef.current) return;
         const isManual = manualRequestRef.current;
+        if (!checked.configured) {
+          // 应用内更新未配置（本 fork 已彻底关闭）：不提示新版本，也不作检查失败处理。
+          hasKnownUpdateRef.current = false;
+          setResult(checked);
+          setPhase("idle");
+          setErrorMessage(null);
+          return;
+        }
         const available = Boolean(checked.available && checked.version);
         hasKnownUpdateRef.current = available;
         setResult(checked);
@@ -160,8 +168,11 @@ export function useUpdater(snapshot: Snapshot | null, windowVisible: boolean) {
     await task;
   }, []);
 
+  const updateConfigured = Boolean(snapshot?.update_configured);
   const autoCheckEligible = Boolean(
-    snapshot && (
+    updateConfigured
+    && snapshot
+    && (
       snapshot.profile === "production"
       || snapshot.in_app_update_supported
       || snapshot.auto_update_check_enabled
@@ -267,6 +278,7 @@ export function useUpdater(snapshot: Snapshot | null, windowVisible: boolean) {
     busy,
     hasUpdate,
     noticeVisible,
+    configured: updateConfigured,
     checkForUpdates,
     installUpdate,
     openReleases,

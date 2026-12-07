@@ -4,6 +4,12 @@
 
 This changelog tracks feature updates, security hardening, and bug fixes for MuseLink, kept in sync with repository pushes and releases.
 
+## [v0.5.6] - 2026-12-07
+
+### Changes
+- **In-app update checks are now disabled entirely**: This fork is self-maintained, so the app no longer contacts the official update server — there is no automatic check on startup, a manual "Check for updates" makes no network request, and the "new version available" prompt never appears again. Future upgrades are done by manually downloading and installing the new installer.
+  - `is_configured()` in `updater.rs` now returns `false`, `check_updates` immediately returns a "not configured" result, and `install_update` refuses outright; the snapshot fields `update_configured`, `in_app_update_supported`, and `auto_update_check_enabled` are always `false`, so the frontend no longer schedules automatic checks. The changelog now uses only the copy bundled with the app and is no longer synced from the official repository.
+
 ## [v0.5.5] - 2026-12-07
 
 ### Fixes

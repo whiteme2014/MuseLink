@@ -179,7 +179,8 @@ fn has_nsis_uninstaller(install_dir: &Path) -> bool {
 }
 
 pub fn is_configured() -> bool {
-    true
+    // 本 fork 为自维护版本：应用内更新已彻底关闭，不再连接官方更新服务器。
+    false
 }
 
 pub fn debug_auto_check_enabled() -> bool {
@@ -294,22 +295,8 @@ fn changelog_urls(language: Language) -> (&'static str, &'static str, &'static s
     }
 }
 
-#[tauri::command]
-pub fn get_bundled_changelog(
-    language: Language,
-    runtime: State<'_, UpdaterRuntime>,
-) -> ChangelogResponse {
-    let (key, bundled, _, web_url) = changelog_urls(language);
-    if let Ok(cache) = runtime.changelogs.lock()
-        && let Some(cached) = cache.get(key)
-    {
-        return ChangelogResponse {
-            markdown: cached.markdown.clone(),
-            source: "remote".into(),
-            synced_at: Some(cached.synced_at.clone()),
-            remote_url: web_url.into(),
-        };
-    }
+fn bundled_changelog_response(language: Language) -> ChangelogResponse {
+    let (_, bundled, _, web_url) = changelog_urls(language);
     ChangelogResponse {
         markdown: bundled.to_owned(),
         source: "bundled".into(),
@@ -319,57 +306,20 @@ pub fn get_bundled_changelog(
 }
 
 #[tauri::command]
+pub fn get_bundled_changelog(
+    language: Language,
+    _runtime: State<'_, UpdaterRuntime>,
+) -> ChangelogResponse {
+    bundled_changelog_response(language)
+}
+
+#[tauri::command]
 pub async fn fetch_remote_changelog(
     language: Language,
-    runtime: State<'_, UpdaterRuntime>,
+    _runtime: State<'_, UpdaterRuntime>,
 ) -> Result<ChangelogResponse, String> {
-    let (key, _, raw_url, web_url) = changelog_urls(language);
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(CHANGELOG_TIMEOUT)
-        .user_agent(concat!("MuseLink/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| "无法初始化更新日志请求客户端".to_string())?;
-    let mut response = client
-        .get(raw_url)
-        .send()
-        .await
-        .map_err(|_| "无法连接 GitHub 同步更新日志".to_string())?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err("暂时无法获取最新更新日志".into());
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "更新日志读取中断".to_string())?
-    {
-        if bytes.len() + chunk.len() > MAX_CHANGELOG_BYTES {
-            return Err("更新日志内容超出允许大小".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let markdown = String::from_utf8(bytes).map_err(|_| "更新日志编码无效".to_string())?;
-    if !markdown.contains("## [") {
-        return Err("更新日志格式异常".into());
-    }
-    let synced_at = chrono::Utc::now().to_rfc3339();
-    if let Ok(mut cache) = runtime.changelogs.lock() {
-        cache.insert(
-            key,
-            CachedChangelog {
-                markdown: markdown.clone(),
-                synced_at: synced_at.clone(),
-            },
-        );
-    }
-    Ok(ChangelogResponse {
-        markdown,
-        source: "remote".into(),
-        synced_at: Some(synced_at),
-        remote_url: web_url.into(),
-    })
+    // 应用内更新已彻底关闭：更新日志只使用随应用内置的版本，不再远程同步。
+    Ok(bundled_changelog_response(language))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -541,237 +491,37 @@ pub async fn check_updates(
     state: State<'_, Arc<ServiceController>>,
     runtime: State<'_, UpdaterRuntime>,
 ) -> Result<UpdateCheckResult, String> {
+    // 本 fork 为自维护版本：应用内更新已彻底关闭，检查直接返回未配置结果，
+    // 不再向官方更新服务器发出任何请求。
+    if let Ok(mut pending) = runtime.pending.lock() {
+        *pending = None;
+    }
     let kind = install_kind(&state.profile);
-    let current_version = app.package_info().version.to_string();
-    // 便携版、Linux .deb/源码构建等形态不需要匹配特定平台安装器，直接读取同一份静态
-    // latest.json 比对语义化版本，确保新版本提醒与更新详情不漏报。
-    if !kind.can_install_in_app() {
-        if let Ok(mut pending) = runtime.pending.lock() {
-            *pending = None;
-        }
-        return check_static_manifest(current_version, kind, state.logs.as_ref()).await;
-    }
-    let updater = build_updater(&app)?;
-    match updater.check().await {
-        Ok(Some(update)) => {
-            let version = update.version.clone();
-            let notes = update.body.clone();
-            let date = update.date.map(|d| d.to_string());
-            if let Ok(mut pending) = runtime.pending.lock() {
-                *pending = Some(update);
-            }
-            state
-                .logs
-                .runtime_entry("info", &format!("发现新版本 v{version}"));
-            Ok(UpdateCheckResult {
-                configured: true,
-                available: true,
-                current_version,
-                version: Some(version),
-                notes,
-                date,
-                can_install_in_app: kind.can_install_in_app(),
-                install_kind: kind.as_str().into(),
-                releases_url: RELEASES_PAGE_URL.into(),
-                message: None,
-            })
-        }
-        Ok(None) => {
-            if let Ok(mut pending) = runtime.pending.lock() {
-                *pending = None;
-            }
-            Ok(UpdateCheckResult {
-                configured: true,
-                available: false,
-                current_version,
-                version: None,
-                notes: None,
-                date: None,
-                can_install_in_app: kind.can_install_in_app(),
-                install_kind: kind.as_str().into(),
-                releases_url: RELEASES_PAGE_URL.into(),
-                message: Some("当前已是最新版本".into()),
-            })
-        }
-        Err(UpdaterError::ReleaseNotFound) => {
-            if let Ok(mut pending) = runtime.pending.lock() {
-                *pending = None;
-            }
-            state
-                .logs
-                .runtime_entry("info", "更新源尚无可用更新清单，按已是最新版本处理");
-            Ok(UpdateCheckResult {
-                configured: true,
-                available: false,
-                current_version,
-                version: None,
-                notes: None,
-                date: None,
-                can_install_in_app: kind.can_install_in_app(),
-                install_kind: kind.as_str().into(),
-                releases_url: RELEASES_PAGE_URL.into(),
-                message: Some("当前已是最新版本".into()),
-            })
-        }
-        Err(error) => {
-            state
-                .logs
-                .runtime_entry("warn", &format!("更新检查失败：{error}"));
-            Err(check_error_message(&error))
-        }
-    }
+    Ok(UpdateCheckResult {
+        configured: false,
+        available: false,
+        current_version: app.package_info().version.to_string(),
+        version: None,
+        notes: None,
+        date: None,
+        can_install_in_app: false,
+        install_kind: kind.as_str().into(),
+        releases_url: RELEASES_PAGE_URL.into(),
+        message: Some("应用内更新未配置".into()),
+    })
 }
 
 #[tauri::command]
 pub async fn install_update(
-    app: AppHandle,
-    state: State<'_, Arc<ServiceController>>,
+    _app: AppHandle,
+    _state: State<'_, Arc<ServiceController>>,
     runtime: State<'_, UpdaterRuntime>,
 ) -> Result<(), String> {
-    if !debug_install_qa_enabled() {
-        state.profile.require_production()?;
+    // 应用内更新已彻底关闭：清掉可能残留的待安装更新并直接拒绝。
+    if let Ok(mut pending) = runtime.pending.lock() {
+        *pending = None;
     }
-    let kind = install_kind(&state.profile);
-    if !kind.can_install_in_app() {
-        return Err("当前版本不支持应用内覆盖安装，请前往 GitHub Releases 下载新版".into());
-    }
-    let mut update = match runtime.pending.lock().ok().and_then(|mut slot| slot.take()) {
-        Some(cached) => cached,
-        None => {
-            let updater = build_updater(&app)?;
-            updater
-                .check()
-                .await
-                .map_err(|error| check_error_message(&error))?
-                .ok_or_else(|| "当前已是最新版本".to_string())?
-        }
-    };
-    let target_version = update.version.clone();
-    update.timeout = Some(DOWNLOAD_TIMEOUT);
-
-    state
-        .logs
-        .runtime_entry("info", &format!("开始下载更新 v{target_version}"));
-    let _ = app.emit(
-        PROGRESS_EVENT,
-        UpdateProgress {
-            stage: "downloading".into(),
-            downloaded: 0,
-            total: None,
-        },
-    );
-
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let last_emitted = Arc::new(AtomicU64::new(0));
-    let last_total = Arc::new(Mutex::new(None::<u64>));
-    let last_tick = Arc::new(Mutex::new(Instant::now()));
-
-    let chunk_app = app.clone();
-    let chunk_downloaded = Arc::clone(&downloaded);
-    let chunk_last_emitted = Arc::clone(&last_emitted);
-    let chunk_last_total = Arc::clone(&last_total);
-    let chunk_last_tick = Arc::clone(&last_tick);
-
-    let finish_app = app.clone();
-    let finish_downloaded = Arc::clone(&downloaded);
-    let finish_total = Arc::clone(&last_total);
-
-    let bytes = match update
-        .download(
-            move |chunk_length, content_length| {
-                let current = chunk_downloaded.fetch_add(chunk_length as u64, Ordering::Relaxed)
-                    + chunk_length as u64;
-                if let Ok(mut total_slot) = chunk_last_total.lock() {
-                    *total_slot = content_length;
-                }
-                let prev = chunk_last_emitted.load(Ordering::Relaxed);
-                let elapsed_ok = chunk_last_tick
-                    .lock()
-                    .map(|t| t.elapsed() >= Duration::from_millis(120))
-                    .unwrap_or(false);
-                if current.saturating_sub(prev) >= PROGRESS_EMIT_STEP_BYTES
-                    || elapsed_ok
-                    || content_length.is_some_and(|total| current >= total)
-                {
-                    chunk_last_emitted.store(current, Ordering::Relaxed);
-                    if let Ok(mut tick) = chunk_last_tick.lock() {
-                        *tick = Instant::now();
-                    }
-                    let _ = chunk_app.emit(
-                        PROGRESS_EVENT,
-                        UpdateProgress {
-                            stage: "downloading".into(),
-                            downloaded: current,
-                            total: content_length,
-                        },
-                    );
-                }
-            },
-            move || {
-                let current = finish_downloaded.load(Ordering::Relaxed);
-                let total = finish_total.lock().ok().and_then(|v| *v).or(Some(current));
-                let _ = finish_app.emit(
-                    PROGRESS_EVENT,
-                    UpdateProgress {
-                        stage: "verifying".into(),
-                        downloaded: current,
-                        total,
-                    },
-                );
-            },
-        )
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            state
-                .logs
-                .runtime_entry("warn", &format!("更新下载或校验失败：{error}"));
-            return Err(install_error_message(&error));
-        }
-    };
-
-    let final_bytes = downloaded.load(Ordering::Relaxed).max(bytes.len() as u64);
-    let _ = app.emit(
-        PROGRESS_EVENT,
-        UpdateProgress {
-            stage: "installing".into(),
-            downloaded: final_bytes,
-            total: Some(final_bytes),
-        },
-    );
-
-    if let Err(error) = state.suspend_for_update().await {
-        state
-            .logs
-            .runtime_entry("warn", &format!("更新前停服失败：{error}"));
-        return Err("更新前停止本地服务失败，请稍后重试".into());
-    }
-
-    // Windows 上 update.install 会拉起被动模式 NSIS（/P /UPDATE /R）并退出主进程；
-    // Linux AppImage 上 update.install 替换文件后会返回 Ok(())，需显式重启进入新版。
-    // 提前置位 exiting 避免 ExitRequested 再次进入 20 秒异步关停流程。
-    state.exiting.store(true, Ordering::SeqCst);
-    match update.install(bytes) {
-        Ok(()) => {
-            #[cfg(not(target_os = "windows"))]
-            {
-                app.restart();
-            }
-            #[cfg(target_os = "windows")]
-            {
-                Ok(())
-            }
-        }
-        Err(error) => {
-            state.exiting.store(false, Ordering::SeqCst);
-            state
-                .logs
-                .runtime_entry("warn", &format!("更新安装器启动失败：{error}"));
-            state.resume_after_update_failure().await;
-            Err("更新安装失败，已尝试恢复原连接；也可前往 GitHub Releases 手动更新".into())
-        }
-    }
+    Err("应用内更新未配置".into())
 }
 
 #[cfg(test)]

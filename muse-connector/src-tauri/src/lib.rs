@@ -39,10 +39,10 @@ fn get_snapshot(
     };
     let install_kind = updater::install_kind(&state.profile);
     result["platform"] = json!(std::env::consts::OS);
-    result["update_configured"] = json!(updater::is_configured());
-    result["in_app_update_supported"] = json!(install_kind.can_install_in_app());
-    result["auto_update_check_enabled"] =
-        json!(!state.profile.is_development() || updater::debug_auto_check_enabled());
+    // 本 fork 应用内更新已彻底关闭：快照恒报未配置，前端不再排程自动检查。
+    result["update_configured"] = json!(false);
+    result["in_app_update_supported"] = json!(false);
+    result["auto_update_check_enabled"] = json!(false);
     result["install_kind"] = json!(install_kind.as_str());
     result
 }
