@@ -9,6 +9,7 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 ### Changes
 - **In-app update checks are now disabled entirely**: This fork is self-maintained, so the app no longer contacts the official update server — there is no automatic check on startup, a manual "Check for updates" makes no network request, and the "new version available" prompt never appears again. Future upgrades are done by manually downloading and installing the new installer.
   - `is_configured()` in `updater.rs` now returns `false`, `check_updates` immediately returns a "not configured" result, and `install_update` refuses outright; the snapshot fields `update_configured`, `in_app_update_supported`, and `auto_update_check_enabled` are always `false`, so the frontend no longer schedules automatic checks. The changelog now uses only the copy bundled with the app and is no longer synced from the official repository.
+- **Fixed two agent-token permission gaps**: remote input injection (`/agent/v1/input`) did not verify the token's exec permission, and remote screen viewing (`/agent/v1/screen`) did not verify the token's read permission, so an under-privileged token could call them while Full Control or screen sharing was enabled on this computer. Both endpoints now check the token's permission first and return 403 when it is missing.
 
 ## [v0.5.5] - 2026-12-07
 

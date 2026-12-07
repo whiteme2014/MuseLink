@@ -980,9 +980,23 @@ async fn agent_screen(State(state): State<ApiState>, request: Request) -> Respon
         if let Some(response) = get_auth_failure(&state, &parts) {
             return response;
         }
-        let Some(_principal) = state.agent_principal(auth_header(&parts)) else {
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
+        // 令牌本身还须具备读取权限：开关/完全控制是本机侧的总闸，令牌的权限范围是
+        // 调用方侧的凭据，两道都过才放行，避免低权限令牌蹭本机开关看屏。
+        if !principal.allows_operation(Operation::Read) {
+            return respond(
+                &state,
+                &parts,
+                403,
+                json!({"error": "read_permission_required", "message": "this agent token does not have read permission"}),
+                true,
+                None,
+                None,
+                None,
+            );
+        }
         // 看屏幕是隐私能力：只认本机桌面端打开的「允许远程看屏幕」开关，或生效中的
         // 「完全控制」（其语义本就涵盖远程查看）；agent 令牌没有任何开启它的接口。
         let full_control = state
@@ -1046,9 +1060,23 @@ async fn agent_input(State(state): State<ApiState>, request: Request) -> Respons
     };
     blocking_response(state.inner.control_jobs.clone(), move || {
         let _guard = state.access_guard();
-        let Some(_principal) = state.agent_principal(auth_header(&parts)) else {
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
+        // 输入注入与命令执行同级敏感：令牌本身须具备 exec 权限，不能只凭完全控制
+        // 开着就放行低权限令牌（与 exec 接口的 allows_exec 校验保持一致）。
+        if !principal.allows_exec() {
+            return respond(
+                &state,
+                &parts,
+                403,
+                json!({"error": "exec_permission_required", "message": "this agent token does not have exec permission"}),
+                true,
+                None,
+                None,
+                None,
+            );
+        }
         // 输入注入等于把手放到主人的鼠标键盘上：只认「完全控制」，不设独立开关；
         // 完全控制关着一律拒绝，而完全控制本身只能在本机桌面端切换。
         let full_control = state
@@ -3794,6 +3822,77 @@ mod tests {
         let audit = std::fs::read_to_string(&e.state.paths().audit).unwrap();
         assert!(audit.contains(r#""endpoint":"/agent/v1/input""#));
         assert!(!audit.contains(&key));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn agent_screen_and_input_reject_underprivileged_tokens() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use super::super::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-perm-test-{}", token::generate()));
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        profile.initialize_development().unwrap();
+        let (access, error) = AccessRuntime::open(&profile);
+        assert_eq!(error, None);
+        e.state.attach_access(access.clone());
+        let fixture = home.join("files");
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("fixture".into(), fixture.clone())].into(),
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.save(policy, false).unwrap();
+
+        // 只有 search 权限的低权限令牌：无 read、无 exec。
+        let limited = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "search-only".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: false,
+                        write: false,
+                        exec: false,
+                    },
+                    roots: None,
+                },
+                false,
+                |s| e.state.audit().protect_secret(s),
+            )
+            .unwrap();
+
+        // 看屏：本机开关已打开，低权限令牌仍因缺 read 权限被拒。
+        e.state.set_screen_share_enabled(true);
+        let (code, body, _) =
+            call(&e.app, "GET", "/agent/v1/screen", Some(&limited.secret), "").await;
+        assert_eq!(code, 403);
+        assert_eq!(body["error"], "read_permission_required");
+
+        // 输入注入：完全控制已打开，低权限令牌仍因缺 exec 权限被拒。
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        exec.set_full_control(true, None, None);
+        e.state.attach_exec(exec);
+        let payload = json!({"actions": [{"type": "key", "keys": "enter"}]}).to_string();
+        let (code, body, _) = call(
+            &e.app,
+            "POST",
+            "/agent/v1/input",
+            Some(&limited.secret),
+            &payload,
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body["error"], "exec_permission_required");
+
         let _ = std::fs::remove_dir_all(&home);
     }
 
