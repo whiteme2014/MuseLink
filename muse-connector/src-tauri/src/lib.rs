@@ -71,6 +71,35 @@ fn get_logs(
     }
 }
 #[tauri::command]
+fn launch_snip() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let home = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| "找不到用户目录".to_string())?;
+        let exe = home
+            .join("Desktop")
+            .join("muselink")
+            .join("SnapTool")
+            .join("SnapTool.exe");
+        if !exe.exists() {
+            return Err(
+                "没找到截图工具 SnapTool.exe（应在桌面 muselink\\SnapTool 文件夹里）".into(),
+            );
+        }
+        std::process::Command::new(&exe)
+            .arg("capture")
+            .spawn()
+            .map_err(|e| format!("拉起截图工具失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("截图按键目前只支持 Windows".into())
+    }
+}
+
+#[tauri::command]
 async fn toggle_connection(
     enable: bool,
     state: tauri::State<'_, Services>,
@@ -1208,6 +1237,7 @@ pub fn run() {
             get_config,
             get_logs,
             toggle_connection,
+            launch_snip,
             save_config,
             save_file_access,
             list_local_disks,
