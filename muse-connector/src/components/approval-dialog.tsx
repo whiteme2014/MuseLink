@@ -117,7 +117,7 @@ export default function ApprovalDialog({ bridge }: { bridge: BridgeModel }) {
   };
 
   return (
-    <Dialog open onOpenChange={() => undefined}>
+    <Dialog open modal={false} onOpenChange={() => undefined}>
       <DialogContent
         showCloseButton={false}
         onEscapeKeyDown={(event) => {
@@ -127,7 +127,7 @@ export default function ApprovalDialog({ bridge }: { bridge: BridgeModel }) {
           }
         }}
         onPointerDownOutside={(event) => event.preventDefault()}
-        className="max-w-lg gap-4 rounded-xl"
+        className="max-h-[calc(100dvh-1rem)] max-w-lg gap-4 overflow-y-auto rounded-xl pb-0"
       >
         <DialogHeader className="gap-1.5">
           <div className="flex flex-wrap items-center gap-2">
@@ -252,7 +252,7 @@ export default function ApprovalDialog({ bridge }: { bridge: BridgeModel }) {
           ) : null}
         </div>
 
-        <DialogFooter className="flex-wrap gap-2">
+        <DialogFooter className="sticky bottom-0 -mx-6 flex-wrap gap-2 border-t bg-popover px-6 py-4">
           <Button
             type="button"
             variant="outline"

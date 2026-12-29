@@ -137,14 +137,13 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
   }, [deviceName.pending]);
   useEffect(() => { scroll.current?.querySelector('[data-slot="scroll-area-viewport"]')?.scrollTo(0, 0); }, [page]);
   useEffect(() => {
-    if (!guideVisible) return;
     const checkDialogs = () => setDialogOpen(!!document.querySelector('[data-slot="dialog-content"], [data-slot="alert-dialog-content"]'));
     const observer = new MutationObserver(checkDialogs);
     // Radix 将模态弹层挂到 body，避免观察页面里的普通渲染。
-    observer.observe(document.body, { childList: true });
+    observer.observe(document.body, { childList: true, subtree: true });
     checkDialogs();
     return () => observer.disconnect();
-  }, [guideVisible]);
+  }, []);
   useEffect(() => {
     if (!focusRequest || focusRequest.page !== page || confirmation || dialogOpen) return;
     const content = scroll.current;
@@ -324,7 +323,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
           {s?.log_errors?.length ? <Notice title={t("日志未能完整保存")} error>{s.log_errors.map(diagnostic).join(" · ")}</Notice> : null}
           {s ? <>
             <TabsContent value="overview"><Overview bridge={bridge} confirm={confirm} guideVisible={guideVisible} guiding={guiding} guideCanContinue={guideCanContinue} onStartGuide={expandGuide} onOpenConnection={() => navigate("connection", "muse-agent-connection")} onOpenRemoteApproval={() => navigate("roots", "exec-and-remote-approval")} onTestPublicConnection={() => testPublicConnection()} /></TabsContent>
-            <TabsContent value="chat">{page === "chat" ? <Suspense fallback={loadingPage}><Chat suspended={guideVisible || guideSuspended} /></Suspense> : null}</TabsContent>
+            <TabsContent value="chat">{page === "chat" ? <Suspense fallback={loadingPage}><Chat suspended={guideVisible || guideSuspended || changelogModal !== null || (s?.pending_approvals.length ?? 0) > 0} /></Suspense> : null}</TabsContent>
             {visited.has("connection") ? <TabsContent value="connection" forceMount className="data-[state=inactive]:hidden"><Suspense fallback={loadingPage}><Connection bridge={bridge} deviceName={deviceName} confirm={confirm} guideVisible={guideVisible} guiding={guiding} guideCanContinue={guideCanContinue} onDirtyChange={setConnectionDirty} onStartGuide={expandGuide} onCollapseGuide={dismissGuide} onOpenRemoteApproval={() => navigate("roots", "remote-approval-card")} /></Suspense></TabsContent> : null}
             <TabsContent value="roots">{page === "roots" ? <Suspense fallback={loadingPage}><Roots bridge={bridge} guided={guideVisible && !hasFileGrant(s.file_access)} guiding={guiding} onAccessSaved={expandGuide} confirm={confirm} onManageTokens={() => navigate("connection", "muse-agent-connection")} onOpenConnection={() => navigate("connection", "connection-provider-card")} /></Suspense> : null}</TabsContent>
             {visited.has("logs") ? <TabsContent value="logs" forceMount className="data-[state=inactive]:hidden"><Suspense fallback={loadingPage}><Logs key={s.run_id} bridge={bridge} selected={page === "logs"} /></Suspense></TabsContent> : null}

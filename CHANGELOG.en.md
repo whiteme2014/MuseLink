@@ -4,6 +4,12 @@
 
 This changelog tracks feature updates, security hardening, and bug fixes for MuseLink, kept in sync with repository pushes and releases.
 
+## [v0.5.8] - 2026-12-29
+
+### Fixes
+- **Fix the approval dialog being covered by the Chat page, with unreachable buttons and blocked tab switching**: While a command awaits approval the chat web view now hides automatically, the approval dialog stays fully visible and centered with its buttons always reachable, and the dialog is non-modal so other tabs can still be opened while it waits.
+  - The dialog watcher only ran while the setup guide was visible, so once the guide was hidden the chat child webview no longer suspended for dialogs and its native layer covered the lower half of the approval dialog. `App.tsx` now always watches for dialogs and suspends the chat webview while approvals, confirmations, or the changelog dialog are open; `approval-dialog.tsx` is non-modal with a sticky footer so the decision buttons stay visible and long content scrolls inside the dialog.
+
 ## [v0.5.7] - 2026-12-09
 
 ### New Features
